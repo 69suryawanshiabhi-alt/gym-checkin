@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Mark attendance</title>
+<style>
+  :root { --bg:#10120E; --card:#1A1D16; --lime:#B6F23A; --muted:#9AA08F; --err:#ff6b6b; --warn:#ffb74d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:#fff; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; min-height:100vh; display:flex; justify-content:center; }
+  main { width:100%; max-width:420px; padding:28px 20px 40px; }
+  h1 { font-size:26px; margin:8px 0 4px; text-align:center; }
+  .sub { color:var(--muted); text-align:center; margin:0 0 26px; }
+  .logo { text-align:center; font-size:46px; color:var(--lime); }
+  button, input, select { font:inherit; }
+  .big { display:block; width:100%; padding:20px; margin:0 0 14px; border:0; border-radius:16px; background:var(--lime); color:#000; font-size:20px; font-weight:700; }
+  .big.alt { background:var(--card); color:#fff; border:1.5px solid var(--lime); }
+  label { display:block; color:var(--muted); margin:16px 0 6px; font-size:14px; }
+  input, select { width:100%; padding:16px; border-radius:12px; border:0; background:var(--card); color:#fff; font-size:18px; }
+  input:focus, select:focus { outline:2px solid var(--lime); }
+  .go { display:block; width:100%; margin-top:22px; padding:16px; border:0; border-radius:12px; background:var(--lime); color:#000; font-size:18px; font-weight:700; }
+  .go:disabled { opacity:.5; }
+  .link { background:none; border:0; color:var(--muted); width:100%; margin-top:14px; padding:10px; font-size:15px; text-decoration:underline; }
+  #msg { margin-top:22px; padding:16px; border-radius:12px; text-align:center; font-size:17px; line-height:1.4; display:none; }
+  #msg.ok { display:block; background:#1d2a10; border:1.5px solid var(--lime); color:var(--lime); }
+  #msg.err { display:block; background:#2a1414; border:1.5px solid var(--err); color:var(--err); }
+  #msg.warn { display:block; background:#2a2010; border:1.5px solid var(--warn); color:var(--warn); }
+  [hidden] { display:none !important; }
+  .foot { color:var(--muted); font-size:12px; text-align:center; margin-top:30px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="logo">&#127947;</div>
+  <h1 id="gym">Mark attendance</h1>
+  <p class="sub">Choose who you are</p>
+
+  <div id="menu">
+    <button class="big" id="btnMember" type="button">Members</button>
+    <button class="big alt" id="btnStaff" type="button">Staff</button>
+  </div>
+
+  <form id="memberForm" hidden autocomplete="off">
+    <label for="memberId">Your Member ID</label>
+    <input id="memberId" type="text" autocapitalize="characters" autocomplete="off" placeholder="e.g. AJ0001 or just 1" required>
+    <button class="go" type="submit">Check in</button>
+    <button class="link" type="button" data-back>Back</button>
+  </form>
+
+  <form id="staffForm" hidden autocomplete="off">
+    <label for="role">Your role</label>
+    <select id="role">
+      <option>Receptionist</option>
+      <option>Trainer</option>
+      <option>Manager</option>
+      <option>Custom</option>
+    </select>
+    <label for="mobile">Your mobile number</label>
+    <input id="mobile" type="tel" inputmode="numeric" maxlength="10" autocomplete="off" placeholder="10 digit number" required>
+    <button class="go" type="submit">Check in / Check out</button>
+    <button class="link" type="button" data-back>Back</button>
+  </form>
+
+  <div id="msg" role="status" aria-live="polite"></div>
+  <p class="foot">Scan the gym QR code again any time you need this page.</p>
+</main>
+<noscript><p style="text-align:center;color:#fff">Please turn on JavaScript to mark your attendance.</p></noscript>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getFirestore, doc, getDoc, setDoc, updateDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+// ---- Paste your Firebase WEB app settings here (Firebase console >
+// ---- Project settings > Your apps > Web app > Config). Three values.
+const firebaseConfig = {
+  apiKey: "PASTE_API_KEY",
+  projectId: "PASTE_PROJECT_ID",
+  appId: "PASTE_APP_ID"
+};
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const gymId = params.get("g") || "";
+const key = params.get("k") || "";
+const prefix = (params.get("p") || "").toUpperCase();
+const gymName = params.get("n") || "";
+
+if (gymName) { $("gym").textContent = gymName; document.title = gymName + " - attendance"; }
+
+const msg = $("msg");
+function show(kind, text) { msg.className = kind; msg.textContent = text; }
+function clearMsg() { msg.className = ""; msg.textContent = ""; }
+
+const configured = !firebaseConfig.apiKey.startsWith("PASTE");
+const linkOk = gymId && key;
+if (!linkOk) {
+  $("menu").hidden = true;
+  show("err", "This QR link is not valid. Please scan the QR code at the gym again.");
+} else if (!configured) {
+  $("menu").hidden = true;
+  show("err", "This page is not set up yet. Ask the gym owner.");
+}
+
+let db = null;
+if (linkOk && configured) db = getFirestore(initializeApp(firebaseConfig));
+
+const pad = (n) => String(n).padStart(2, "0");
+const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const fmtDate = (d) => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+const fmtTime = (d) => d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const withTimeout = (p, ms = 15000) => Promise.race([
+  p, new Promise((_, rej) => setTimeout(() => rej({ code: "timeout" }), ms))
+]);
+
+function showForm(which) {
+  clearMsg();
+  $("menu").hidden = which !== "menu";
+  $("memberForm").hidden = which !== "member";
+  $("staffForm").hidden = which !== "staff";
+  if (which === "member") $("memberId").focus();
+  if (which === "staff") $("mobile").focus();
+}
+$("btnMember").onclick = () => showForm("member");
+$("btnStaff").onclick = () => showForm("staff");
+document.querySelectorAll("[data-back]").forEach((b) => (b.onclick = () => showForm("menu")));
+
+function finish(kind, text) {
+  show(kind, text);
+  if (kind === "ok") {
+    $("memberId").value = ""; $("mobile").value = "";
+    setTimeout(() => { if (msg.className === "ok") showForm("menu"); }, 8000);
+  }
+}
+
+// ---------------- Members
+$("memberForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = e.target.querySelector(".go");
+  clearMsg();
+  let id = $("memberId").value.trim().toUpperCase();
+  if (/^\d+$/.test(id)) id = prefix + id.padStart(4, "0");
+  if (!id) return finish("err", "Enter your Member ID.");
+  btn.disabled = true;
+  try {
+    const snap = await withTimeout(getDoc(doc(db, "gyms", gymId, "lookup", `${key}_m_${id}`)));
+    if (!snap.exists()) return finish("err", "Member ID not found. Please check the ID on your card.");
+    const m = snap.data();
+    if (m.archived) return finish("err", "This membership is not active. Please speak to the front desk.");
+    const expiry = m.expiry.toDate();
+    if (expiry.getTime() + 24 * 3600 * 1000 <= Date.now()) {
+      return finish("err", `Your membership expired on ${fmtDate(expiry)}. Please renew at the front desk.`);
+    }
+    const now = new Date();
+    const dk = dateKey(now);
+    try {
+      await withTimeout(setDoc(doc(db, "gyms", gymId, "attendance", `${id}_${dk}`), {
+        memberId: id, memberName: m.name, dateKey: dk, monthKey: dk.slice(0, 7),
+        checkIn: serverTimestamp(), source: "qr", qrKey: key
+      }));
+      finish("ok", `Attendance marked. Welcome, ${m.name}! (${fmtTime(now)})`);
+    } catch (err) {
+      if (err.code === "permission-denied") {
+        finish("warn", "Your attendance is already marked for today. If it is not, please tell the front desk.");
+      } else throw err;
+    }
+  } catch (err) {
+    finish("err", err.code === "timeout"
+      ? "Could not reach the server. Check your internet and try again."
+      : "Something went wrong. Please try again or tell the front desk.");
+  } finally { btn.disabled = false; }
+};
+
+// ---------------- Staff
+$("staffForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = e.target.querySelector(".go");
+  clearMsg();
+  const mobile = $("mobile").value.replace(/\D/g, "");
+  const role = $("role").value;
+  if (mobile.length !== 10) return finish("err", "Enter your 10 digit mobile number.");
+  btn.disabled = true;
+  try {
+    const snap = await withTimeout(getDoc(doc(db, "gyms", gymId, "lookup", `${key}_s_${mobile}`)));
+    if (!snap.exists()) return finish("err", "No staff member found with this mobile number.");
+    const s = snap.data();
+    if (!s.active) return finish("err", "Your access is switched off. Please speak to the owner.");
+    if (s.title !== role) return finish("err", "The role does not match this mobile number.");
+    const now = new Date();
+    const dk = dateKey(now);
+    const ref = doc(db, "gyms", gymId, "staffAttendance", `${s.uid}_${dk}`);
+    try {
+      await withTimeout(setDoc(ref, {
+        staffUid: s.uid, staffName: s.name, title: s.title, mobile,
+        dateKey: dk, monthKey: dk.slice(0, 7),
+        checkIn: serverTimestamp(), source: "qr", qrKey: key
+      }));
+      return finish("ok", `Checked in. Welcome, ${s.name}! (${fmtTime(now)})`);
+    } catch (err) {
+      if (err.code !== "permission-denied") throw err;
+    }
+    // Already checked in today: this scan is the check-out.
+    try {
+      await withTimeout(updateDoc(ref, { checkOut: serverTimestamp(), chk: key }));
+      finish("ok", `Checked out. Thank you, ${s.name}! (${fmtTime(new Date())})`);
+    } catch (err) {
+      if (err.code === "permission-denied") {
+        finish("warn", "You have already checked in and out today. If this is wrong, please tell the owner.");
+      } else throw err;
+    }
+  } catch (err) {
+    finish("err", err.code === "timeout"
+      ? "Could not reach the server. Check your internet and try again."
+      : "Something went wrong. Please try again or tell the owner.");
+  } finally { btn.disabled = false; }
+};
+</script>
+</body>
+</html>
