@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Invoice</title>
+<style>
+  :root { --ink:#1b2230; --grey:#5c6676; --line:#d9dee7; --blue:#1f4e9e; --red:#d62828; --green:#1e8e3e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#eef1f6; color:var(--ink);
+         font-family: Roboto, "Segoe UI", Arial, sans-serif; font-size:14px; }
+  .wrap { max-width:720px; margin:0 auto; padding:16px; }
+  .bar { display:flex; justify-content:flex-end; margin-bottom:10px; }
+  button { background:#1f4e9e; color:#fff; border:0; border-radius:8px; padding:10px 16px;
+           font-size:14px; cursor:pointer; }
+  .sheet { background:#fff; border:1px solid var(--line); border-radius:10px; padding:26px; }
+  .top { display:flex; justify-content:space-between; gap:16px; align-items:flex-start; }
+  .gym { font-size:20px; font-weight:700; }
+  .sub { color:var(--grey); font-size:12px; margin-top:4px; line-height:1.4; }
+  .inv { color:var(--blue); font-size:26px; font-weight:700; letter-spacing:.5px; text-align:right; }
+  .void { color:var(--red); font-weight:700; text-align:right; margin-top:4px; }
+  .box { border:1px solid var(--line); border-radius:10px; padding:14px; margin-top:14px; }
+  .grid4 { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
+  .lab { color:var(--grey); font-size:10px; letter-spacing:.6px; margin-bottom:3px; }
+  .val { font-weight:600; word-break:break-word; }
+  .row { display:flex; justify-content:space-between; gap:10px; padding:8px 0; border-top:1px solid var(--line); }
+  .row:first-child { border-top:0; }
+  .plan { display:flex; justify-content:space-between; color:var(--blue); font-weight:700; padding-bottom:8px; }
+  .h { font-size:11px; font-weight:700; letter-spacing:.6px; padding-bottom:8px; border-bottom:1px solid var(--line); margin-bottom:4px; }
+  .due { display:flex; justify-content:space-between; align-items:center; font-weight:700; }
+  .due .amt { font-size:20px; }
+  .bad { border-color:#f1b3b3; color:var(--red); }
+  .good { border-color:#b7e1c3; color:var(--green); }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th { color:var(--grey); font-weight:500; text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); }
+  td { padding:8px 6px; border-bottom:1px solid var(--line); }
+  tr:last-child td { border-bottom:0; }
+  .type { color:var(--blue); font-size:10px; font-weight:700; }
+  .scroll { overflow-x:auto; margin:0 -14px; padding:0 14px; }
+  .foot { text-align:center; color:var(--grey); font-size:12px; margin-top:18px; }
+  #msg { text-align:center; padding:60px 16px; color:var(--grey); }
+  @media (max-width:560px) {
+    .grid4 { grid-template-columns:1fr 1fr; }
+    .sheet { padding:16px; }
+    .inv { font-size:22px; }
+  }
+  @media print {
+    body { background:#fff; }
+    .bar { display:none; }
+    .wrap { padding:0; max-width:none; }
+    .sheet { border:0; padding:0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar" id="bar" style="display:none"><button onclick="window.print()">Download / Print PDF</button></div>
+  <div id="msg">Loading your invoice...</div>
+  <div class="sheet" id="sheet" style="display:none"></div>
+</div>
+
+<script>
+// Paste the same two values you used in index.html (the QR check-in page).
+const API_KEY    = "PASTE_API_KEY";
+const PROJECT_ID = "PASTE_PROJECT_ID";
+
+const q = new URLSearchParams(location.search);
+const gymId = q.get("g");
+const token = q.get("t");
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => (
+    {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function money(n) {
+  return "\u20B9" + Number(n || 0).toLocaleString("en-IN", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+}
+// Turns a Firestore REST value into a plain value.
+function dec(v) {
+  if (!v) return null;
+  if ("stringValue" in v) return v.stringValue;
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return v.doubleValue;
+  if ("booleanValue" in v) return v.booleanValue;
+  if ("timestampValue" in v) return v.timestampValue;
+  if ("arrayValue" in v) return (v.arrayValue.values || []).map(dec);
+  if ("mapValue" in v) {
+    const o = {}, f = v.mapValue.fields || {};
+    for (const k in f) o[k] = dec(f[k]);
+    return o;
+  }
+  return null;
+}
+function fail(text) {
+  document.getElementById("msg").textContent = text;
+}
+
+async function load() {
+  if (API_KEY.startsWith("PASTE") || PROJECT_ID.startsWith("PASTE")) {
+    return fail("This page is not set up yet. Ask the gym.");
+  }
+  if (!gymId || !token) return fail("This invoice link is not valid.");
+  const url = "https://firestore.googleapis.com/v1/projects/" + encodeURIComponent(PROJECT_ID) +
+    "/databases/(default)/documents/gyms/" + encodeURIComponent(gymId) +
+    "/publicReceipts/" + encodeURIComponent(token) + "?key=" + encodeURIComponent(API_KEY);
+  let res;
+  try { res = await fetch(url); } catch (e) { return fail("Could not load the invoice. Check your internet and try again."); }
+  if (!res.ok) return fail("This invoice link is not valid or has expired.");
+  const doc = await res.json();
+  const d = {};
+  for (const k in (doc.fields || {})) d[k] = dec(doc.fields[k]);
+  render(d);
+}
+
+function render(d) {
+  document.title = "Invoice - " + (d.gymName || "") + " | " + (d.memberName || "");
+  const paid = Number(d.pendingDue || 0) <= 0.001;
+  const rows = (d.rows || []).map(r =>
+    "<tr><td>" + esc(r.date) + "</td><td class='type'>" + esc(r.type) + "</td><td>" + esc(r.package || "-") +
+    "</td><td>" + esc(r.method || "-") + "</td><td>" + money(r.amount) + "</td><td style='font-weight:700;color:" +
+    (r.status === "Paid" ? "var(--green)" : "var(--red)") + "'>" + esc(r.status) + "</td></tr>").join("");
+
+  document.getElementById("sheet").innerHTML =
+    "<div class='top'><div><div class='gym'>" + esc(d.gymName) + "</div>" +
+      "<div class='sub'>" + esc(d.gymAddress) + (d.gymPhone ? "<br>Phone: " + esc(d.gymPhone) : "") + "</div></div>" +
+      "<div><div class='inv'>INVOICE</div>" + (d.voided ? "<div class='void'>VOIDED</div>" : "") + "</div></div>" +
+    "<div class='box grid4'>" +
+      "<div><div class='lab'>BILL TO</div><div class='val'>" + esc(d.memberName) + "</div></div>" +
+      "<div><div class='lab'>MEMBER ID</div><div class='val'>" + esc(d.memberId) + "</div></div>" +
+      "<div><div class='lab'>DATE</div><div class='val'>" + esc(d.dateText) + "</div></div>" +
+      "<div><div class='lab'>RECEIPT NO</div><div class='val'>" + esc(d.receiptNo) + "</div></div></div>" +
+    "<div class='box'><div class='plan'><span>Plan: " + esc(d.planName || "-") + "</span><span>" + esc(d.duration) + "</span></div>" +
+      "<div class='row'><span>Start Date</span><span>" + esc(d.startText) + "</span></div>" +
+      "<div class='row'><span>End Date</span><span>" + esc(d.endText) + "</span></div></div>" +
+    "<div class='box'><div class='h'>PLAN PAYMENT BREAKDOWN</div>" +
+      "<div class='row'><span>Plan Amount</span><span>" + money(d.planAmount) + "</span></div>" +
+      (Number(d.discount) > 0 ? "<div class='row'><span>Discount</span><span>- " + money(d.discount) + "</span></div>" : "") +
+      "<div class='row'><span>Payment Method</span><span>" + esc(d.method || "-") + "</span></div>" +
+      "<div class='row'><b>Amount Paid</b><b>" + money(d.amountPaid) + "</b></div></div>" +
+    "<div class='box due " + (paid ? "good" : "bad") + "'><span>" + (paid ? "Fully Paid" : "Total Pending Due") +
+      "</span><span class='amt'>" + money(d.pendingDue) + "</span></div>" +
+    "<div class='box'><div class='h'>RECENT TRANSACTIONS</div><div class='scroll'><table><thead><tr>" +
+      "<th>Date</th><th>Type</th><th>Package</th><th>Method</th><th>Amount</th><th>Status</th></tr></thead><tbody>" +
+      rows + "</tbody></table></div></div>" +
+    "<div class='foot'>Thank you for training with us!</div>";
+
+  document.getElementById("msg").style.display = "none";
+  document.getElementById("sheet").style.display = "block";
+  document.getElementById("bar").style.display = "flex";
+}
+load();
+</script>
+</body>
+</html>
