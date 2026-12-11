@@ -113,6 +113,44 @@ const withTimeout = (p, ms = 15000) => Promise.race([
   p, new Promise((_, rej) => setTimeout(() => rej({ code: "timeout" }), ms))
 ]);
 
+
+// ---------------- Location check (only when the owner switched it on)
+function getPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject({ user: "This phone or browser cannot share its location, so attendance cannot be marked. Please speak to the front desk." });
+    navigator.geolocation.getCurrentPosition(
+      (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }),
+      (e) => reject({ user: e.code === 1
+        ? "Please allow location access to mark attendance. Your location is only used to check that you are at the gym."
+        : "Could not find your location. Turn on the phone's location (GPS), go near a window or outside, and try again." }),
+      { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }
+    );
+  });
+}
+function distanceM(lat1, lng1, lat2, lng2) {
+  const R = 6371000, rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad, dLng = (lng2 - lng1) * rad;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+// Returns {} when no check is needed, or the phone's position when it is inside the gym.
+// Throws {user: "..."} with a message to show when it is not.
+async function checkLocation() {
+  const snap = await withTimeout(getDoc(doc(db, "gyms", gymId, "lookup", `${key}_c_gps`)));
+  const cfg = snap.exists() ? snap.data() : null;
+  if (!cfg || !cfg.on) return {};
+  show("warn", "Checking your location...");
+  const pos = await getPosition();
+  const dist = distanceM(pos.lat, pos.lng, cfg.lat, cfg.lng);
+  const allowed = cfg.radius + Math.min(pos.acc, 100);
+  if (dist > allowed) {
+    throw { user: `You must be at the gym to mark attendance. You are about ${Math.round(dist)} m away.` };
+  }
+  clearMsg();
+  return pos;
+}
+const gpsFields = (g) => (g.lat === undefined ? {} : { lat: g.lat, lng: g.lng, acc: Math.round(g.acc) });
+
 function showForm(which) {
   clearMsg();
   $("menu").hidden = which !== "menu";
@@ -151,12 +189,14 @@ $("memberForm").onsubmit = async (e) => {
     if (expiry.getTime() + 24 * 3600 * 1000 <= Date.now()) {
       return finish("err", `Your membership expired on ${fmtDate(expiry)}. Please renew at the front desk.`);
     }
+    let gps;
+    try { gps = await checkLocation(); } catch (e) { return finish("err", e.user || "Could not check your location. Please try again."); }
     const now = new Date();
     const dk = dateKey(now);
     try {
       await withTimeout(setDoc(doc(db, "gyms", gymId, "attendance", `${id}_${dk}`), {
         memberId: id, memberName: m.name, dateKey: dk, monthKey: dk.slice(0, 7),
-        checkIn: serverTimestamp(), source: "qr", qrKey: key
+        checkIn: serverTimestamp(), source: "qr", qrKey: key, ...gpsFields(gps)
       }));
       finish("ok", `Attendance marked. Welcome, ${m.name}! (${fmtTime(now)})`);
     } catch (err) {
@@ -186,6 +226,8 @@ $("staffForm").onsubmit = async (e) => {
     const s = snap.data();
     if (!s.active) return finish("err", "Your access is switched off. Please speak to the owner.");
     if (s.title !== role) return finish("err", "The role does not match this mobile number.");
+    let gps;
+    try { gps = await checkLocation(); } catch (e) { return finish("err", e.user || "Could not check your location. Please try again."); }
     const now = new Date();
     const dk = dateKey(now);
     const ref = doc(db, "gyms", gymId, "staffAttendance", `${s.uid}_${dk}`);
@@ -193,7 +235,7 @@ $("staffForm").onsubmit = async (e) => {
       await withTimeout(setDoc(ref, {
         staffUid: s.uid, staffName: s.name, title: s.title, mobile,
         dateKey: dk, monthKey: dk.slice(0, 7),
-        checkIn: serverTimestamp(), source: "qr", qrKey: key
+        checkIn: serverTimestamp(), source: "qr", qrKey: key, ...gpsFields(gps)
       }));
       return finish("ok", `Checked in. Welcome, ${s.name}! (${fmtTime(now)})`);
     } catch (err) {
@@ -201,7 +243,10 @@ $("staffForm").onsubmit = async (e) => {
     }
     // Already checked in today: this scan is the check-out.
     try {
-      await withTimeout(updateDoc(ref, { checkOut: serverTimestamp(), chk: key }));
+      await withTimeout(updateDoc(ref, {
+        checkOut: serverTimestamp(), chk: key,
+        ...(gps.lat === undefined ? {} : { outLat: gps.lat, outLng: gps.lng, outAcc: Math.round(gps.acc) })
+      }));
       finish("ok", `Checked out. Thank you, ${s.name}! (${fmtTime(new Date())})`);
     } catch (err) {
       if (err.code === "permission-denied") {
